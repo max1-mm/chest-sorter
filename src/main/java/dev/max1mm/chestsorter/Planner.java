@@ -21,6 +21,8 @@ public final class Planner {
 		public final boolean shulker;
 		public final List<Stack> slots;
 		public Label label; // null unless this is a named shulker box
+		public boolean ender;
+		public boolean sourceOnly; // hoppers, droppers, dispensers: emptied, never filled
 		final Map<Category, Integer> quota = new LinkedHashMap<>();
 
 		public Box(boolean shulker, List<Stack> slots) {
@@ -29,7 +31,7 @@ public final class Planner {
 		}
 
 		boolean accepts(Category c) {
-			return !(shulker && c == Category.SHULKERS);
+			return !sourceOnly && !(shulker && c == Category.SHULKERS);
 		}
 
 		int rank(Kind k) {
@@ -42,7 +44,7 @@ public final class Planner {
 		}
 
 		int capacity() {
-			return (int) slots.stream().filter(s -> s == null || !s.kind().pinned()).count();
+			return sourceOnly ? 0 : (int) slots.stream().filter(s -> s == null || !s.kind().pinned()).count();
 		}
 	}
 
@@ -75,30 +77,46 @@ public final class Planner {
 			Kind k = kinds.get(key);
 			if (total > 0) need.merge(k.category(), (total + k.max() - 1) / k.max(), Integer::sum);
 		});
-		// First choice: every category gets containers to itself. Otherwise pack them back to back.
-		if (!assign(boxes, need, true)) assign(boxes, need, false);
+		boxes.forEach(b -> b.quota.clear());
+		// Unnamed shulker boxes are filled to the brim first, valuables leading (categories are in priority order).
+		List<Box> shulkers = boxes.stream().filter(b -> b.shulker && b.label == null).toList();
+		assign(shulkers, need, false);
+		// Any room still spare in a shulker box is open to every category.
+		for (Box box : shulkers) {
+			int left = box.capacity() - box.quota.values().stream().mapToInt(Integer::intValue).sum();
+			if (left <= 0) continue;
+			for (Category c : Category.values()) {
+				if (box.accepts(c)) box.quota.merge(c, left, Integer::sum);
+			}
+		}
+		// Whatever is left goes to the rest: a container per category if possible, otherwise back to back.
+		List<Box> others = boxes.stream().filter(b -> !b.shulker && !b.sourceOnly).toList();
+		if (!assign(others, new java.util.EnumMap<>(need), true)) {
+			others.forEach(b -> b.quota.clear());
+			assign(others, need, false);
+		}
 	}
 
+	/** Hands out slots, reducing need as it goes. False if exclusive containers ran out. */
 	private static boolean assign(List<Box> boxes, Map<Category, Integer> need, boolean exclusive) {
-		boxes.forEach(b -> b.quota.clear());
 		int[] free = boxes.stream().mapToInt(Box::capacity).toArray();
 		for (Map.Entry<Category, Integer> e : need.entrySet()) {
-			int left = e.getValue();
-			// Valuables go to shulker boxes first. Everything else goes to chests and barrels first.
-			boolean wantShulker = e.getKey() == Category.VALUABLES;
+			// The ender chest takes valuables first and everything else last.
+			boolean valuable = e.getKey() == Category.VALUABLES;
 			List<Box> order = new ArrayList<>(boxes);
-			order.sort(Comparator.comparing((Box b) -> b.shulker != wantShulker));
+			order.sort(Comparator.comparing((Box b) -> b.ender != valuable));
 			for (Box box : order) {
 				int i = boxes.indexOf(box);
+				int left = e.getValue();
 				if (left <= 0) break;
-				if (box.label != null || free[i] == 0 || !box.accepts(e.getKey())) continue;
+				if (free[i] == 0 || !box.accepts(e.getKey())) continue;
 				if (exclusive && !box.quota.isEmpty()) continue;
 				int take = exclusive ? free[i] : Math.min(left, free[i]);
 				box.quota.put(e.getKey(), take);
 				free[i] -= take;
-				left -= take;
+				e.setValue(Math.max(0, left - take));
 			}
-			if (left > 0 && exclusive) return false;
+			if (e.getValue() > 0 && exclusive) return false;
 		}
 		return true;
 	}
@@ -106,6 +124,22 @@ public final class Planner {
 	/** The next group of clicks for this container, or null if there is nothing left to do here. */
 	public static List<Ref> next(List<Box> boxes, Box box, List<Stack> spare, boolean relaxed) {
 		List<Stack> slots = box.slots;
+		if (box.sourceOnly) {
+			// Only take things out, and only as much as there is somewhere to put.
+			int hole = spare.indexOf(null);
+			long carried = spare.stream().filter(s -> s != null).count();
+			for (int i = 0; hole >= 0 && i < slots.size(); i++) {
+				Stack s = slots.get(i);
+				if (s == null || s.kind().pinned()) continue;
+				long empty = boxes.stream().filter(b -> b.accepts(s.kind().category()))
+						.flatMap(b -> b.slots.stream()).filter(t -> t == null).count();
+				int partial = boxes.stream().filter(b -> b.accepts(s.kind().category())).flatMap(b -> b.slots.stream())
+						.filter(t -> t != null && t.kind().key() == s.kind().key())
+						.mapToInt(t -> t.kind().max() - t.count()).sum();
+				if (empty > carried || carried == 0 && partial >= s.count()) return move(cont(i), spare(hole));
+			}
+			return null;
+		}
 		// 1. Merge partial stacks.
 		for (int i = 0; i < slots.size(); i++) {
 			Stack a = slots.get(i);
@@ -121,7 +155,7 @@ public final class Planner {
 			Stack s = slots.get(i);
 			if (s == null || s.kind().pinned()) continue;
 			Category c = s.kind().category();
-			if (claimedElsewhere(boxes, box, s.kind())) {
+			if (claimedElsewhere(boxes, box, s.kind()) || toppedUpElsewhere(boxes, box, s.kind())) {
 				misplaced.add(i);
 			} else if (box.label != null) {
 				if (!relaxed && box.rank(s.kind()) == 0) misplaced.add(i);
@@ -136,7 +170,7 @@ public final class Planner {
 			Stack s = spare.get(k);
 			if (s == null || !box.accepts(s.kind().category())) continue;
 			Category c = s.kind().category();
-			if (claimedElsewhere(boxes, box, s.kind())) continue;
+			if (claimedElsewhere(boxes, box, s.kind()) || toppedUpElsewhere(boxes, box, s.kind())) continue;
 			boolean matches = box.rank(s.kind()) > 0;
 			if (box.label == null) {
 				if (!relaxed && !box.quota.containsKey(c)) continue;
@@ -190,6 +224,26 @@ public final class Planner {
 	private static boolean claimedElsewhere(List<Box> boxes, Box here, Kind k) {
 		int mine = here.rank(k);
 		return boxes.stream().anyMatch(b -> b != here && b.rank(k) > mine && b.hasRoomFor(k));
+	}
+
+	/** True if an unnamed shulker box still has space meant for this item, so it should move there. */
+	private static boolean toppedUpElsewhere(List<Box> boxes, Box here, Kind k) {
+		boolean hereIsShulker = here.shulker && here.label == null;
+		if (here.rank(k) > 0) return false;
+		for (Box b : boxes) {
+			if (b == here) {
+				if (hereIsShulker) return false; // only earlier shulker boxes take from later ones
+				continue;
+			}
+			if (!b.shulker || b.label != null || !b.quota.containsKey(k.category())) continue;
+			long used = b.slots.stream().filter(s -> s != null && !s.kind().pinned()
+					&& s.kind().category() == k.category()).count();
+			boolean freeSlot = used < b.quota.get(k.category()) && b.slots.contains(null);
+			if (freeSlot || b.slots.stream().anyMatch(s -> s != null && s.kind().key() == k.key() && s.count() < k.max())) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	private static boolean same(Stack a, Stack b) {

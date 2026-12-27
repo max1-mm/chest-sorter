@@ -4,7 +4,7 @@ import java.util.Set;
 
 /** Item groups, in the order they are laid out. Edit classify() to change what goes where. */
 public enum Category {
-	SHULKERS("Shulker boxes"), VALUABLES("Valuables and ores"), GEAR("Tools and armour"),
+	SHULKERS("Shulker boxes"), VALUABLES("Valuables and ores"), MUSIC("Music discs"), GEAR("Tools and armour"),
 	NETHER_END("Nether and End"), WOOD("Wood"), STONE("Stone"), NATURE("Dirt and plants"),
 	COLOURED("Wool, glass, concrete"), REDSTONE("Redstone"), FOOD("Food"), MOB("Mob drops"), MISC("Other");
 
@@ -47,6 +47,7 @@ public enum Category {
 	/** id is the item's path, e.g. "oak_log". */
 	public static Category classify(String id, boolean food, boolean damageable, boolean woodTag) {
 		if (ends(id, "shulker_box")) return SHULKERS;
+		if (id.startsWith("music_disc") || id.startsWith("disc_fragment")) return MUSIC;
 		if (VALUABLE.contains(id) || ends(id, "_ore")) return VALUABLES;
 		if (damageable || GEAR_IDS.contains(id) || ends(id, "_sword", "_pickaxe", "_axe", "_shovel", "_hoe",
 				"_spear", "_helmet", "_chestplate", "_leggings", "_boots", "_horse_armor")) return GEAR;

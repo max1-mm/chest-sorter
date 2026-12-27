@@ -1,4 +1,5 @@
 {
   "key.category.chestsorter.main": "Chest Sorter",
-  "key.chestsorter.sort": "Sort nearby containers"
+  "key.chestsorter.sort": "Sort nearby storage",
+  "key.chestsorter.sort_everything": "Sort, and empty hoppers/droppers/dispensers"
 }

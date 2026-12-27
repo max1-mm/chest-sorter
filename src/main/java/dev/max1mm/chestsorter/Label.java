@@ -15,6 +15,7 @@ public record Label(Set<Category> categories, Set<String> words) {
 
 	private static final Map<Category, List<String>> ALIASES = Map.ofEntries(
 			Map.entry(Category.VALUABLES, List.of("valuable", "valuables", "loot", "treasure", "gems", "precious", "money")),
+			Map.entry(Category.MUSIC, List.of("music", "disc", "discs", "record", "records")),
 			Map.entry(Category.GEAR, List.of("tool", "tools", "gear", "armor", "armour", "weapon", "weapons", "equipment", "kit")),
 			Map.entry(Category.NETHER_END, List.of("nether", "end")),
 			Map.entry(Category.WOOD, List.of("wood", "wooden")),

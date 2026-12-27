@@ -17,14 +17,18 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.ChestMenu;
 import net.minecraft.world.inventory.ContainerInput;
+import net.minecraft.world.inventory.DispenserMenu;
+import net.minecraft.world.inventory.HopperMenu;
 import net.minecraft.world.inventory.ShulkerBoxMenu;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.block.BarrelBlock;
 import net.minecraft.world.level.block.ChestBlock;
+import net.minecraft.world.level.block.DispenserBlock;
+import net.minecraft.world.level.block.EnderChestBlock;
+import net.minecraft.world.level.block.HopperBlock;
 import net.minecraft.world.level.block.ShulkerBoxBlock;
-import net.minecraft.world.level.block.TrappedChestBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.ChestType;
 import net.minecraft.world.phys.BlockHitResult;
@@ -45,6 +49,8 @@ final class SortSession {
 		final BlockPos pos;
 		final BlockPos other; // second half of a double chest, or null
 		final boolean shulker;
+		boolean ender, machine;
+		int single = 27;
 		Planner.Box box;
 
 		Target(BlockPos pos, BlockPos other, boolean shulker) {
@@ -54,22 +60,25 @@ final class SortSession {
 		}
 
 		int size() {
-			return other == null ? 27 : 54;
+			return other == null ? single : 54;
 		}
 	}
 
 	private State state = State.IDLE;
 	private LocalPlayer owner;
 	private final List<Target> targets = new ArrayList<>();
+	private final List<String> skipped = new ArrayList<>(); // storage that couldn't be opened
 	private final List<Integer> spareSlots = new ArrayList<>(); // offsets into the 36 player slots of a container menu
 	private final List<ItemStack> prototypes = new ArrayList<>();
 	private AbstractContainerMenu menu;
 	private boolean spareKnown, surveying, relaxed, visitedThisPass;
 	private int index, wait, age, passes, menuWaited;
 
-	void tick(Minecraft client, boolean pressed) {
+	void tick(Minecraft client, boolean pressed, boolean pressedEverything) {
 		if (state == State.IDLE) {
-			if (pressed && client.player != null && client.gui.screen() == null) start(client);
+			if ((pressed || pressedEverything) && client.player != null && client.gui.screen() == null) {
+				start(client, pressedEverything);
+			}
 			return;
 		}
 		LocalPlayer player = client.player;
@@ -78,7 +87,7 @@ final class SortSession {
 			return;
 		}
 		age++;
-		if (pressed && age > 20) {
+		if ((pressed || pressedEverything) && age > 20) {
 			stop(client, "Sorting cancelled.");
 			return;
 		}
@@ -98,7 +107,7 @@ final class SortSession {
 		}
 	}
 
-	private void start(Minecraft client) {
+	private void start(Minecraft client, boolean everything) {
 		LocalPlayer player = client.player;
 		if (player.isSpectator() || player.isShiftKeyDown()) {
 			say(player, "Stop sneaking (and leave spectator mode) first.");
@@ -107,9 +116,10 @@ final class SortSession {
 		targets.clear();
 		spareSlots.clear();
 		prototypes.clear();
-		scan(client);
+		skipped.clear();
+		scan(client, everything);
 		if (targets.isEmpty()) {
-			say(player, "No chests, barrels or shulker boxes in reach.");
+			say(player, "No storage in reach.");
 			return;
 		}
 		owner = player;
@@ -122,31 +132,50 @@ final class SortSession {
 		say(player, "Checking " + targets.size() + " containers. Press Esc to stop.");
 	}
 
-	private void scan(Minecraft client) {
+	private void scan(Minecraft client, boolean everything) {
 		LocalPlayer player = client.player;
 		int r = (int) Math.ceil(player.blockInteractionRange()) + 1;
 		BlockPos centre = BlockPos.containing(player.getEyePosition());
 		List<BlockPos> taken = new ArrayList<>();
+		boolean enderFound = false;
 		for (BlockPos p : BlockPos.betweenClosed(centre.offset(-r, -r, -r), centre.offset(r, r, r))) {
 			BlockPos pos = p.immutable();
 			if (taken.contains(pos)) continue;
 			BlockState block = client.level.getBlockState(pos);
-			boolean chest = block.getBlock() instanceof ChestBlock && !(block.getBlock() instanceof TrappedChestBlock);
+			boolean chest = block.getBlock() instanceof ChestBlock;
 			boolean shulker = block.getBlock() instanceof ShulkerBoxBlock;
-			if (!chest && !shulker && !(block.getBlock() instanceof BarrelBlock)) continue;
+			boolean ender = block.getBlock() instanceof EnderChestBlock;
+			boolean hopper = block.getBlock() instanceof HopperBlock;
+			boolean machine = hopper || block.getBlock() instanceof DispenserBlock; // droppers are dispensers too
+			if (!chest && !shulker && !ender && !(machine && everything)
+					&& !(block.getBlock() instanceof BarrelBlock)) continue;
+			if (ender && enderFound) continue; // every ender chest holds the same things
 			BlockPos other = null;
 			if (chest && block.getValue(ChestBlock.TYPE) != ChestType.SINGLE) {
 				Direction facing = block.getValue(ChestBlock.FACING);
 				other = pos.relative(block.getValue(ChestBlock.TYPE) == ChestType.LEFT
 						? facing.getClockWise() : facing.getCounterClockWise());
 			}
-			if (hit(client, pos) == null && (other == null || hit(client, other) == null)) continue;
+			boolean inReach = player.isWithinBlockInteractionRange(pos, 0.0)
+					|| other != null && player.isWithinBlockInteractionRange(other, 0.0);
+			if (!inReach) continue;
 			taken.add(pos);
 			if (other != null) taken.add(other);
-			targets.add(new Target(pos, other, shulker));
+			if (hit(client, pos) == null && (other == null || hit(client, other) == null)) {
+				skipped.add(where(pos) + " (hidden)");
+				continue;
+			}
+			Target target = new Target(pos, other, shulker);
+			target.ender = ender;
+			target.machine = machine;
+			if (machine) target.single = hopper ? 5 : 9;
+			enderFound |= ender;
+			targets.add(target);
 		}
 		// Top to bottom, then across, so each category ends up in neighbouring containers.
-		targets.sort(Comparator.<Target>comparingInt(t -> -t.pos.getY())
+		// Shulker boxes are handled first.
+		targets.sort(Comparator.<Target, Boolean>comparing(t -> !t.shulker)
+				.thenComparingInt(t -> -t.pos.getY())
 				.thenComparingInt(t -> t.pos.getX())
 				.thenComparingInt(t -> t.pos.getZ()));
 	}
@@ -167,7 +196,15 @@ final class SortSession {
 					ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, player));
 			if (result.getType() == HitResult.Type.BLOCK && result.getBlockPos().equals(pos)) return result;
 		}
+		// In your own world, chests behind other blocks are opened too. Servers may see that as cheating.
+		if (client.getSingleplayerServer() != null && player.isWithinBlockInteractionRange(pos, 0.0)) {
+			return new BlockHitResult(centre, Direction.UP, pos, false);
+		}
 		return null;
+	}
+
+	private static String where(BlockPos pos) {
+		return pos.getX() + " " + pos.getY() + " " + pos.getZ();
 	}
 
 	private void open(Minecraft client) {
@@ -212,7 +249,8 @@ final class SortSession {
 		AbstractContainerMenu current = player.containerMenu;
 		Target target = targets.get(index);
 		// The state id stays 0 until the server has sent the contents.
-		if ((current instanceof ChestMenu || current instanceof ShulkerBoxMenu)
+		if ((current instanceof ChestMenu || current instanceof ShulkerBoxMenu
+				|| current instanceof HopperMenu || current instanceof DispenserMenu)
 				&& client.gui.screen() instanceof AbstractContainerScreen<?>
 				&& current.getStateId() != 0 && current.slots.size() == target.size() + 36) {
 			menu = current;
@@ -224,6 +262,7 @@ final class SortSession {
 		// Blocked, locked or protected: leave it out.
 		if (current != player.inventoryMenu) player.closeContainer();
 		targets.remove(index);
+		skipped.add(where(target.pos) + " (blocked or locked)");
 		if (!surveying) Planner.allocate(boxes());
 		state = State.OPEN;
 		wait = CLOSE_DELAY;
@@ -251,6 +290,8 @@ final class SortSession {
 		for (int i = 0; i < size; i++) contents.add(model(menu.slots.get(i).getItem()));
 		if (target.box == null) {
 			target.box = new Planner.Box(target.shulker, contents);
+			target.box.ender = target.ender;
+			target.box.sourceOnly = target.machine;
 			if (target.shulker && !readName(client, target)) {
 				// Named, but not something we understand: leave that box completely alone.
 				targets.remove(index);
@@ -316,10 +357,13 @@ final class SortSession {
 			StringBuilder places = new StringBuilder();
 			for (Target t : targets) {
 				if (t.box.slots.stream().anyMatch(s -> s != null && s.kind().category() == category)) {
-					places.append(places.isEmpty() ? "" : ", ").append(t.pos.toShortString().replace(",", ""));
+					places.append(places.isEmpty() ? "" : ", ").append(where(t.pos));
 				}
 			}
 			if (!places.isEmpty()) player.sendSystemMessage(Component.literal(category.label + ": " + places));
+		}
+		if (!skipped.isEmpty()) {
+			player.sendSystemMessage(Component.literal("Couldn't open: " + String.join(", ", skipped)));
 		}
 	}
 
