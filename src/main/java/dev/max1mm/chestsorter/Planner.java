@@ -9,7 +9,7 @@ import java.util.Map;
 /** Pure sorting logic (no Minecraft classes). Every click is a plain left click. */
 public final class Planner {
 	/** One distinct item (same id and same components). pinned items are never touched. */
-	public record Kind(int key, String order, Category category, int max, boolean pinned) {}
+	public record Kind(int key, String order, String id, Category category, int max, boolean pinned) {}
 
 	public record Stack(Kind kind, int count) {}
 
@@ -20,6 +20,7 @@ public final class Planner {
 	public static final class Box {
 		public final boolean shulker;
 		public final List<Stack> slots;
+		public Label label; // null unless this is a named shulker box
 		final Map<Category, Integer> quota = new LinkedHashMap<>();
 
 		public Box(boolean shulker, List<Stack> slots) {
@@ -29,6 +30,15 @@ public final class Planner {
 
 		boolean accepts(Category c) {
 			return !(shulker && c == Category.SHULKERS);
+		}
+
+		int rank(Kind k) {
+			return label == null ? 0 : label.rank(k.id(), k.category());
+		}
+
+		boolean hasRoomFor(Kind k) {
+			return accepts(k.category()) && slots.stream().anyMatch(s -> s == null
+					|| s.kind().key() == k.key() && s.count() < k.max());
 		}
 
 		int capacity() {
@@ -47,10 +57,23 @@ public final class Planner {
 				kinds.put(s.kind().key(), s.kind());
 			}
 		}
+		int[] free = boxes.stream().mapToInt(Box::capacity).toArray();
+		// Named boxes claim their items first, exact item names before category names.
+		for (int rank = 2; rank >= 1; rank--) {
+			for (int i = 0; i < boxes.size(); i++) {
+				for (Map.Entry<Integer, Integer> e : totals.entrySet()) {
+					Kind k = kinds.get(e.getKey());
+					if (boxes.get(i).rank(k) != rank || !boxes.get(i).accepts(k.category())) continue;
+					int slots = Math.min(free[i], (e.getValue() + k.max() - 1) / k.max());
+					free[i] -= slots;
+					e.setValue(Math.max(0, e.getValue() - slots * k.max()));
+				}
+			}
+		}
 		Map<Category, Integer> need = new java.util.EnumMap<>(Category.class);
 		totals.forEach((key, total) -> {
 			Kind k = kinds.get(key);
-			need.merge(k.category(), (total + k.max() - 1) / k.max(), Integer::sum);
+			if (total > 0) need.merge(k.category(), (total + k.max() - 1) / k.max(), Integer::sum);
 		});
 		// First choice: every category gets containers to itself. Otherwise pack them back to back.
 		if (!assign(boxes, need, true)) assign(boxes, need, false);
@@ -61,9 +84,14 @@ public final class Planner {
 		int[] free = boxes.stream().mapToInt(Box::capacity).toArray();
 		for (Map.Entry<Category, Integer> e : need.entrySet()) {
 			int left = e.getValue();
-			for (int i = 0; i < boxes.size() && left > 0; i++) {
-				Box box = boxes.get(i);
-				if (free[i] == 0 || !box.accepts(e.getKey())) continue;
+			// Valuables go to shulker boxes first. Everything else goes to chests and barrels first.
+			boolean wantShulker = e.getKey() == Category.VALUABLES;
+			List<Box> order = new ArrayList<>(boxes);
+			order.sort(Comparator.comparing((Box b) -> b.shulker != wantShulker));
+			for (Box box : order) {
+				int i = boxes.indexOf(box);
+				if (left <= 0) break;
+				if (box.label != null || free[i] == 0 || !box.accepts(e.getKey())) continue;
 				if (exclusive && !box.quota.isEmpty()) continue;
 				int take = exclusive ? free[i] : Math.min(left, free[i]);
 				box.quota.put(e.getKey(), take);
@@ -93,27 +121,40 @@ public final class Planner {
 			Stack s = slots.get(i);
 			if (s == null || s.kind().pinned()) continue;
 			Category c = s.kind().category();
-			int count = used.merge(c, 1, Integer::sum);
-			boolean homeless = boxes.stream().noneMatch(b -> b.quota.containsKey(c));
-			if (!relaxed && !homeless && count > box.quota.getOrDefault(c, 0)) misplaced.add(i);
+			if (claimedElsewhere(boxes, box, s.kind())) {
+				misplaced.add(i);
+			} else if (box.label != null) {
+				if (!relaxed && box.rank(s.kind()) == 0) misplaced.add(i);
+			} else {
+				int count = used.merge(c, 1, Integer::sum);
+				boolean homeless = boxes.stream().noneMatch(b -> b.quota.containsKey(c));
+				if (!relaxed && !homeless && count > box.quota.getOrDefault(c, 0)) misplaced.add(i);
+			}
 		}
 		// 2. Put in what belongs here.
 		for (int k = 0; k < spare.size(); k++) {
 			Stack s = spare.get(k);
 			if (s == null || !box.accepts(s.kind().category())) continue;
 			Category c = s.kind().category();
-			if (!relaxed && !box.quota.containsKey(c)) continue;
+			if (claimedElsewhere(boxes, box, s.kind())) continue;
+			boolean matches = box.rank(s.kind()) > 0;
+			if (box.label == null) {
+				if (!relaxed && !box.quota.containsKey(c)) continue;
+			} else if (!matches) {
+				// A named box only takes other things as a last resort, when nothing else has a free slot.
+				if (!relaxed || boxes.stream().anyMatch(b -> b.label == null && b.accepts(c) && b.slots.contains(null))) continue;
+			}
 			for (int i = 0; i < slots.size(); i++) {
 				Stack t = slots.get(i);
 				if (t != null && t.kind().key() == s.kind().key() && t.count() < t.kind().max()) {
 					return move(spare(k), cont(i));
 				}
 			}
-			if (!relaxed && used.getOrDefault(c, 0) >= box.quota.get(c)) continue;
+			if (!relaxed && box.label == null && used.getOrDefault(c, 0) >= box.quota.get(c)) continue;
 			int empty = slots.indexOf(null);
 			if (empty >= 0) return move(spare(k), cont(empty));
 			for (int i : misplaced) {
-				if (slots.get(i).kind().category() != c) return move(spare(k), cont(i));
+				if (slots.get(i).kind().key() != s.kind().key()) return move(spare(k), cont(i));
 			}
 		}
 		// 3. Take out what does not belong.
@@ -143,6 +184,12 @@ public final class Planner {
 			}
 		}
 		return null;
+	}
+
+	/** True if a named box that suits this item better still has room for it. */
+	private static boolean claimedElsewhere(List<Box> boxes, Box here, Kind k) {
+		int mine = here.rank(k);
+		return boxes.stream().anyMatch(b -> b != here && b.rank(k) > mine && b.hasRoomFor(k));
 	}
 
 	private static boolean same(Stack a, Stack b) {

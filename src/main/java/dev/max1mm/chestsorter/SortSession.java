@@ -213,6 +213,7 @@ final class SortSession {
 		Target target = targets.get(index);
 		// The state id stays 0 until the server has sent the contents.
 		if ((current instanceof ChestMenu || current instanceof ShulkerBoxMenu)
+				&& client.gui.screen() instanceof AbstractContainerScreen<?>
 				&& current.getStateId() != 0 && current.slots.size() == target.size() + 36) {
 			menu = current;
 			state = State.ACT;
@@ -250,6 +251,14 @@ final class SortSession {
 		for (int i = 0; i < size; i++) contents.add(model(menu.slots.get(i).getItem()));
 		if (target.box == null) {
 			target.box = new Planner.Box(target.shulker, contents);
+			if (target.shulker && !readName(client, target)) {
+				// Named, but not something we understand: leave that box completely alone.
+				targets.remove(index);
+				player.closeContainer();
+				state = State.OPEN;
+				wait = CLOSE_DELAY;
+				return;
+			}
 		} else {
 			target.box.slots.clear();
 			target.box.slots.addAll(contents);
@@ -270,6 +279,16 @@ final class SortSession {
 		index++;
 		state = State.OPEN;
 		wait = CLOSE_DELAY;
+	}
+
+	/** The server sends a shulker box's custom name as the title of its screen. */
+	private boolean readName(Minecraft client, Target target) {
+		String title = client.gui.screen().getTitle().getString();
+		if (title.equals(Component.translatable("container.shulkerBox").getString())) return true;
+		target.box.label = Label.parse(title, BuiltInRegistries.ITEM.keySet().stream().map(id -> id.getPath()).toList());
+		client.player.sendSystemMessage(Component.literal("\"" + title + "\": "
+				+ (target.box.label == null ? "name not recognised, leaving it alone" : "for " + target.box.label.describe())));
+		return target.box.label != null;
 	}
 
 	private void endPass(Minecraft client) {
@@ -342,7 +361,7 @@ final class SortSession {
 				stack.is(ItemTags.LOGS) || stack.is(ItemTags.PLANKS));
 		// Left-clicking a bundle puts items inside it, so bundles stay where they are.
 		boolean pinned = stack.has(DataComponents.BUNDLE_CONTENTS);
-		Planner.Kind kind = new Planner.Kind(key, id + stack.getComponentsPatch(), category, stack.getMaxStackSize(), pinned);
+		Planner.Kind kind = new Planner.Kind(key, id + stack.getComponentsPatch(), id, category, stack.getMaxStackSize(), pinned);
 		return new Planner.Stack(kind, stack.getCount());
 	}
 }
